@@ -1,0 +1,89 @@
+--- a/pages/content/src/services/input-chips.ts
++++ b/pages/content/src/services/input-chips.ts
+@@ -263,8 +263,12 @@
+   }
+ 
+   /** Called from pilot submitForm (first line). Merges chips into the input via raw insertText, clears them, settles 300ms. */
+-  async flushBeforeSubmit(adapter: AdapterPlugin): Promise<void> {
+-    if (!this.chips.length || adapter !== this.adapter) return;
++  async flushBeforeSubmit(adapter: AdapterPlugin): Promise<boolean> {
++    if (!this.chips.length) return true;
++    if (adapter !== this.adapter) {
++      logger.error('Chip flush aborted: submit adapter does not match chip adapter');
++      return false;
++    }
+ 
+     const flushed = this.chips;
+     const payload = this.composePayload(flushed);
+@@ -274,17 +278,22 @@
+     this.flushing = true;
+     try {
+       const ok = await adapter.insertText?.(payload);
+-      if (ok === false) {
++      if (ok !== true) {
+         // Don't silently lose the payload — restore the chips so the user can retry.
+-        logger.error('Chip flush insertText returned false; restoring chips');
++        logger.error('Chip flush insertText was not confirmed; restoring chips');
+         this.chips = flushed;
+         this.renderBar();
+-        return;
++        return false;
+       }
+       // Mark instructions as delivered for the session only after a successful insert, so the
+       // browser primer stops appearing once the model has the real instructions.
+       if (flushed.some(c => c.source === 'instructions')) instructionsFlushedThisSession = true;
+       await new Promise(r => setTimeout(r, 300));
++    } catch (error) {
++      logger.error('Chip flush failed; restoring chips for retry', error);
++      this.chips = flushed;
++      this.renderBar();
++      return false;
+     } finally {
+       this.flushing = false;
+     }
+@@ -294,6 +303,7 @@
+       this.stopWatchdog();
+       this.removeUI();
+     }
++    return true;
+   }
+ 
+   /**
+--- a/pages/content/src/plugins/adapters/chatgpt.adapter.ts
++++ b/pages/content/src/plugins/adapters/chatgpt.adapter.ts
+@@ -311,18 +311,31 @@
+    * Enhanced with multiple selector fallbacks and better error handling
+    */
+   async submitForm(options?: { formElement?: HTMLFormElement }): Promise<boolean> {
+-    await inputChips.flushBeforeSubmit(this);
++    const chipsFlushed = await inputChips.flushBeforeSubmit(this);
++    if (!chipsFlushed) {
++      this.context.logger.error('ChatGPT submit aborted: pending tool chips could not be inserted');
++      this.emitExecutionFailed('submitForm', 'Pending tool results could not be inserted');
++      return false;
++    }
+ 
+     this.context.logger.debug('Attempting to submit ChatGPT chat input');
+ 
+     let submitButton: HTMLButtonElement | null = null;
+ 
+-    // Try multiple selectors for better compatibility
++    // Select the first visible, enabled native ChatGPT send button. Do not synthesize Enter:
++    // ChatGPT uses Enter for a newline in several composer modes.
+     const selectors = this.selectors.SUBMIT_BUTTON.split(', ');
+     for (const selector of selectors) {
+-      submitButton = document.querySelector(selector.trim()) as HTMLButtonElement;
++      const candidates = Array.from(document.querySelectorAll(selector.trim())) as HTMLButtonElement[];
++      submitButton = candidates.find(button => {
++        const rect = button.getBoundingClientRect();
++        const visible = rect.width > 0 && rect.height > 0 &&
++          getComputedStyle(button).visibility !== 'hidden' &&
++          getComputedStyle(button).display !== 'none';
++        return visible && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
++      }) || null;
+       if (submitButton) {
+-        this.context.logger.debug(`Found submit button using selector: ${selector.trim()}`);
++        this.context.logger.debug(`Found visible, enabled submit button using selector: ${selector.trim()}`);
+         break;
+       }
+     }
